@@ -29,10 +29,28 @@ pub fn handle_create_window(
     taskbar_port: Option<&Port>,
     data: &[u8],
 ) -> SysResult<(u32, LayerType)> {
-    let req = unsafe { &*(data.as_ptr() as *const CreateWindowRequest) };
+    if data.len() != core::mem::size_of::<CreateWindowRequest>() {
+        return Err(redpowder::syscall::SysError::InvalidArgument);
+    }
+    let req = unsafe { data.as_ptr().cast::<CreateWindowRequest>().read_unaligned() };
 
     // 1. Criar memória compartilhada
-    let buffer_size = (req.width * req.height * 4) as usize;
+    let flags = WindowFlags::from_bits(req.flags);
+    let layer = determine_layer(&flags, req.y);
+    let display = render_engine.size();
+    let bytes = req.width as u64 * req.height as u64;
+    if bytes == 0 || bytes > 4 * 1024 * 1024 {
+        return Err(redpowder::syscall::SysError::InvalidArgument);
+    }
+    // Reservar uma única região por janela: arrastar a borda não cria SHMs.
+    let buffer_size = match layer {
+        LayerType::Normal => bytes.max(display.width as u64 * display.height as u64) * 4,
+        LayerType::Panel => bytes * 12 + 4,
+        _ => bytes * 4,
+    } as usize;
+    if buffer_size > 16 * 1024 * 1024 {
+        return Err(redpowder::syscall::SysError::InvalidArgument);
+    }
     let mut shm = SharedMemory::create(buffer_size)?;
 
     // 2. Inicializar buffer com preto
@@ -42,14 +60,19 @@ pub fn handle_create_window(
             (req.width * req.height) as usize,
         )
     };
-    pixels.fill(0xFF000000);
+    pixels.fill(if WindowFlags::from_bits(req.flags).has(WindowFlags::TRANSPARENT) {
+        0
+    } else {
+        0xFF000000
+    });
 
     let shm_id = shm.id();
     let size = Size::new(req.width, req.height);
 
-    // 3. Determinar camada baseada em flags
-    let flags = WindowFlags::from_bits(req.flags);
-    let layer = determine_layer(&flags, req.y);
+    if layer == LayerType::Panel {
+        // Slot zero para leitura, um para escrita e dois disponível para troca.
+        unsafe { shm.as_mut_ptr().cast::<u32>().add(bytes as usize * 3).write(2) };
+    }
 
     // 4. Extrair título
     let title_len = req
@@ -65,11 +88,22 @@ pub fn handle_create_window(
     let window_id = render_engine.create_window(size, shm, layer, title.clone());
 
     // 6. Posicionar
-    render_engine.move_window(window_id, req.x as i32, req.y as i32);
+    let (mut x, mut y) = (req.x as i32, req.y as i32);
+    if layer == LayerType::Normal {
+        let last_x = display.width.saturating_sub(req.width) as i32;
+        let last_y = display.height.saturating_sub(req.height + crate::ui::decoration::TITLEBAR_HEIGHT) as i32;
+        let count = client_ports.len().saturating_sub(2) as i32;
+        x = (x + (count % 9) * 38).clamp(0, last_x);
+        y = (y + (count % 8) * 24).clamp(0, last_y);
+    }
+    render_engine.move_window(window_id, x, y);
 
     // 7. Aplicar flags
     if let Some(win) = render_engine.get_window_mut(window_id) {
         win.flags = flags;
+        if win.has_decorations() && layer == LayerType::Normal {
+            win.size.height += crate::ui::decoration::TITLEBAR_HEIGHT;
+        }
     }
 
     // 8. Conectar porta de resposta
@@ -83,7 +117,9 @@ pub fn handle_create_window(
     }
 
     // 9. Notificar taskbar
-    send_lifecycle_event(taskbar_port, lifecycle_events::CREATED, window_id, &title);
+    if layer == LayerType::Normal {
+        send_lifecycle_event(taskbar_port, lifecycle_events::CREATED, window_id, &title);
+    }
 
     redpowder::println!(
         "[Firefly] Janela {} criada: {}x{} layer={:?} '{}'",
@@ -163,6 +199,10 @@ pub fn handle_destroy_window(
     taskbar_port: Option<&Port>,
     window_id: u32,
 ) {
+    // O cliente também pode enviar DESTROY ao liberar a janela após CLOSE.
+    if render_engine.get_window(window_id).is_none() {
+        return;
+    }
     redpowder::println!("[Firefly] Destruindo janela {}", window_id);
 
     client_ports.retain(|c| c.window_id != window_id);
@@ -177,7 +217,13 @@ pub fn handle_destroy_window(
 
 /// Handler para COMMIT_BUFFER.
 pub fn handle_commit_buffer(render_engine: &mut RenderEngine, data: &[u8]) {
-    let req = unsafe { &*(data.as_ptr() as *const CommitBufferRequest) };
+    if data.len() != core::mem::size_of::<CommitBufferRequest>() {
+        return;
+    }
+    let req = unsafe { data.as_ptr().cast::<CommitBufferRequest>().read_unaligned() };
+    if let Some(win) = render_engine.get_window_mut(req.window_id) {
+        win.acquire_frame();
+    }
     render_engine.mark_window_has_content(req.window_id);
     render_engine.mark_damage(req.window_id);
 }
@@ -208,7 +254,9 @@ pub fn handle_restore_window(
     window_id: u32,
 ) -> Option<u32> {
     if let Some(win) = render_engine.get_window_mut(window_id) {
-        win.restore();
+        if win.state == gfx_types::window::WindowState::Minimized {
+            win.restore();
+        }
         let title = win.title.clone();
         send_lifecycle_event(taskbar_port, lifecycle_events::RESTORED, window_id, &title);
         render_engine.full_screen_damage();

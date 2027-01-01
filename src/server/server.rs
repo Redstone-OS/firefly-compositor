@@ -3,6 +3,11 @@
 //! Servidor principal do compositor Firefly.
 
 use alloc::vec::Vec;
+use gfx_types::geometry::{Point, Rect, Size};
+use gfx_types::window::WindowState;
+use redpowder::input::KeyCode;
+use crate::ui::decoration::BUTTON;
+use super::state::Resize;
 use gfx_types::display::DisplayInfo;
 use gfx_types::window::LayerType;
 use redpowder::graphics::get_info;
@@ -58,6 +63,13 @@ pub struct Server {
     click: ClickState,
     /// Porta da taskbar.
     taskbar_port: Option<Port>,
+    panel: Option<u32>,
+    panel_pressed: bool,
+    alt: bool,
+    super_down: bool,
+    resizing: Option<Resize>,
+    selection_start: Option<Point>,
+    client_press: Option<u32>,
 }
 
 impl Server {
@@ -109,6 +121,13 @@ impl Server {
             drag: DragState::new(),
             click: ClickState::new(),
             taskbar_port: None,
+            panel: None,
+            panel_pressed: false,
+            alt: false,
+            super_down: false,
+            resizing: None,
+            selection_start: None,
+            client_press: None,
         })
     }
 
@@ -177,10 +196,20 @@ impl Server {
                     data,
                 )?;
 
-                // Focar (se não for background)
-                if layer != LayerType::Background {
-                    self.focused_window = Some(window_id);
-                    self.render_engine.set_focus(Some(window_id));
+                if layer == LayerType::Panel && self.panel.is_none() {
+                    self.panel = Some(window_id);
+                } else if layer == LayerType::Normal {
+                    self.focus(Some(window_id));
+                }
+            }
+            opcodes::COMMIT_RESIZE if data.len() == core::mem::size_of::<redpowder::window::protocol::ResizeWindowRequest>() => {
+                let req = unsafe { data.as_ptr().cast::<redpowder::window::protocol::ResizeWindowRequest>().read_unaligned() };
+                if let Some(w) = self.render_engine.get_window_mut(req.window_id) {
+                    let n = req.width as u64 * req.height as u64;
+                    if w.layer == LayerType::Normal && n > 0 && n <= (w.shm.size() / 4) as u64 {
+                        w.buffer_size = Size::new(req.width, req.height);
+                        w.set_has_content();
+                    }
                 }
             }
             opcodes::COMMIT_BUFFER => {
@@ -189,8 +218,12 @@ impl Server {
             opcodes::DESTROY_WINDOW => {
                 let req = unsafe { &*(data.as_ptr() as *const DestroyWindowRequest) };
                 if self.focused_window == Some(req.window_id) {
-                    self.focused_window = None;
-                    self.render_engine.set_focus(None);
+                    self.focus(None);
+                }
+                if self.panel == Some(req.window_id) {
+                    self.panel = None;
+                    self.render_engine.popup_open = false;
+                    self.panel_pressed = false;
                 }
                 handlers::handle_destroy_window(
                     &mut self.render_engine,
@@ -204,6 +237,9 @@ impl Server {
             }
             opcodes::MINIMIZE_WINDOW => {
                 let req = unsafe { &*(data.as_ptr() as *const WindowOpRequest) };
+                if self.focused_window == Some(req.window_id) {
+                    self.focus(None);
+                }
                 handlers::handle_minimize_window(
                     &mut self.render_engine,
                     self.taskbar_port.as_ref(),
@@ -217,8 +253,13 @@ impl Server {
                     self.taskbar_port.as_ref(),
                     req.window_id,
                 ) {
-                    self.focused_window = Some(window_id);
-                    self.render_engine.set_focus(Some(window_id));
+                    self.focus(Some(window_id));
+                }
+            }
+            opcodes::SET_PANEL_POPUP if data.len() == core::mem::size_of::<WindowOpRequest>() => {
+                let req = unsafe { data.as_ptr().cast::<WindowOpRequest>().read_unaligned() };
+                if Some(req.window_id) == self.panel || req.window_id == 0 {
+                    self.render_engine.popup_open = req.window_id != 0;
                 }
             }
             opcodes::REGISTER_TASKBAR => {
@@ -259,19 +300,43 @@ impl Server {
         // Processar teclado
         if req.event_type == 1 {
             self.key_events += 1;
-            if let Some(target_id) = self.focused_window {
-                dispatch_key_event(
-                    &self.client_ports,
-                    target_id,
-                    req.key_code,
-                    req.key_pressed == 1,
-                );
+            let down = req.key_pressed == 1;
+            let code = req.key_code;
+            if code == KeyCode::Alt as u32 {
+                self.alt = down;
+            }
+            if code == KeyCode::SuperLeft as u32 || code == KeyCode::SuperRight as u32 {
+                if down && !self.super_down {
+                    if let Some(id) = self.panel {
+                        dispatch_key_event(&self.client_ports, id, code, true);
+                    }
+                }
+                self.super_down = down;
+                return Ok(());
+            }
+            if self.alt && code == KeyCode::F4 as u32 {
+                if down && !self.render_engine.popup_open {
+                    if let Some(id) = self.focused_window {
+                        self.close(id);
+                    }
+                }
+                return Ok(());
+            }
+            let target = if self.render_engine.popup_open { self.panel } else { self.focused_window };
+            if let Some(id) = target {
+                dispatch_key_event(&self.client_ports, id, code, down);
             }
         }
 
         // Processar mouse
         if req.event_type == 2 {
             self.mouse_events += 1;
+            let top = redpowder::window::protocol::TOP_BAR_HEIGHT as i32;
+            if let Some(id) = self.panel {
+                if self.render_engine.popup_open || self.mouse.y < top || req.mouse_y < top {
+                    super::dispatch::dispatch_motion(&self.client_ports, id, req.mouse_x, req.mouse_y);
+                }
+            }
             self.mouse.update(req.mouse_x, req.mouse_y);
             self.process_mouse_input(req.mouse_buttons)?;
         }
@@ -283,6 +348,51 @@ impl Server {
         let x = self.mouse.x;
         let y = self.mouse.y;
 
+        // Capturar também a soltura do clique que fechou o menu, preservando
+        // o foco e o arraste do aplicativo por baixo da área transparente.
+        if let Some(id) = self.panel {
+            let over_bar = y < redpowder::window::protocol::TOP_BAR_HEIGHT as i32;
+            if self.mouse.left_just_pressed(buttons) && (over_bar || self.render_engine.popup_open) {
+                self.panel_pressed = true;
+                dispatch_mouse_event(&self.client_ports, id, x, y, buttons, true);
+            }
+            if self.panel_pressed {
+                self.panel_pressed = self.mouse.left_pressed(buttons);
+                self.mouse.save_buttons(buttons);
+                return Ok(());
+            }
+        }
+
+        if self.selection_start.is_some() {
+            self.render_engine.selection = if self.mouse.left_pressed(buttons) {
+                self.selection_start.map(|p| Rect::from_points(p, Point::new(x, y)))
+            } else {
+                self.selection_start = None;
+                None
+            };
+            self.mouse.save_buttons(buttons);
+            return Ok(());
+        }
+
+        if let Some(resize) = self.resizing {
+            let rect = resize.bounds(x, y, self.render_engine.size());
+            if let Some(w) = self.render_engine.get_window_mut(resize.id) {
+                w.move_to(rect.x, rect.y);
+                w.resize(rect.width, rect.height);
+                // Um único evento no fim do gesto evita encher a fila IPC.
+                if self.mouse.left_just_released(buttons) {
+                    let content = w.content();
+                    super::dispatch::resize(&self.client_ports, resize.id, content.width, content.height);
+                }
+            }
+            if !self.mouse.left_pressed(buttons) {
+                self.resizing = None;
+            }
+            self.mouse.save_buttons(buttons);
+            return Ok(());
+        }
+
+        self.render_engine.resize_cursor = self.edges(x, y);
         // Click (press)
         if self.mouse.left_just_pressed(buttons) {
             self.handle_mouse_click(x, y, buttons)?;
@@ -293,7 +403,19 @@ impl Server {
             if self.mouse.left_pressed(buttons) {
                 let new_x = x - self.drag.offset_x;
                 let new_y = y - self.drag.offset_y;
-                self.render_engine.move_window(win_id, new_x, new_y);
+                if (x - self.click.point.0).abs() <= 4 && (y - self.click.point.1).abs() <= 4 {
+                    self.mouse.save_buttons(buttons);
+                    return Ok(());
+                }
+                if self.click.last_window.is_some() {
+                    self.click.clear();
+                }
+                let screen = self.render_engine.size();
+                let width = self.render_engine.get_window(win_id).map_or(0, |w| w.size.width);
+                let right = screen.width.saturating_sub(width) as i32;
+                let height = self.render_engine.get_window(win_id).map_or(0, |w| w.size.height);
+                let bottom = screen.height.saturating_sub(height) as i32;
+                self.render_engine.move_window(win_id, new_x.clamp(0, right), new_y.min(bottom));
                 self.render_engine.full_screen_damage();
             } else {
                 self.drag.stop();
@@ -302,7 +424,7 @@ impl Server {
 
         // Release
         if self.mouse.left_just_released(buttons) {
-            if let Some(focused) = self.focused_window {
+            if let Some(focused) = self.client_press.take() {
                 let (rel_x, rel_y) = self.get_relative_coords(focused, x, y);
                 dispatch_mouse_event(&self.client_ports, focused, rel_x, rel_y, buttons, false);
             }
@@ -313,91 +435,81 @@ impl Server {
         Ok(())
     }
 
-    fn handle_mouse_click(&mut self, x: i32, y: i32, buttons: u32) -> SysResult<()> {
-        let window_id = match self.render_engine.window_at_point(x, y) {
-            Some(id) => id,
-            None => return Ok(()),
-        };
-
-        // Atualizar foco
-        if self.focused_window != Some(window_id) {
-            self.focused_window = Some(window_id);
-            self.render_engine.set_focus(Some(window_id));
-
-            if let Some(win) = self.render_engine.get_window(window_id) {
-                let title = win.title.clone();
-                send_lifecycle_event(
-                    self.taskbar_port.as_ref(),
-                    lifecycle_events::FOCUSED,
-                    window_id,
-                    &title,
-                );
-            }
-
-            // Trazer para frente (apenas janelas normais)
-            if let Some(win) = self.render_engine.get_window(window_id) {
-                if win.layer == LayerType::Normal {
-                    self.render_engine.bring_to_front(window_id);
-                }
+    fn focus(&mut self, target: Option<u32>) {
+        if self.focused_window == target {
+            return;
+        }
+        for (id, event) in [(self.focused_window, lifecycle_events::UNFOCUSED),
+                            (target, lifecycle_events::FOCUSED)] {
+            if let Some(win) = id.and_then(|id| self.render_engine.get_window(id)) {
+                send_lifecycle_event(self.taskbar_port.as_ref(), event, win.id.0, &win.title);
             }
         }
-
-        // Dispatch click
-        let (rel_x, rel_y) = self.get_relative_coords(window_id, x, y);
-        dispatch_mouse_event(&self.client_ports, window_id, rel_x, rel_y, buttons, true);
-
-        // Verificar click na title bar
-        self.handle_titlebar_click(window_id, x, y)?;
-
-        Ok(())
+        self.focused_window = target;
+        self.render_engine.set_focus(target);
+        if let Some(id) = target {
+            self.render_engine.bring_to_front(id);
+        }
     }
 
-    fn handle_titlebar_click(&mut self, window_id: u32, x: i32, y: i32) -> SysResult<()> {
-        let (rect, has_decorations, layer) = {
-            let win = match self.render_engine.get_window(window_id) {
-                Some(w) => w,
-                None => return Ok(()),
-            };
-            (win.rect(), win.has_decorations(), win.layer)
-        };
+    fn close(&mut self, id: u32) {
+        if self.focused_window == Some(id) {
+            self.focus(None);
+        }
+        super::dispatch::close(&self.client_ports, id);
+        handlers::handle_destroy_window(
+            &mut self.render_engine, &mut self.client_ports, self.taskbar_port.as_ref(), id,
+        );
+    }
 
-        if !has_decorations || layer == LayerType::Background {
+    fn edges(&self, x: i32, y: i32) -> (i32, i32) {
+        let Some(w) = self.render_engine.window_at_point(x, y)
+            .and_then(|id| self.render_engine.get_window(id)) else { return (0, 0) };
+        if !w.has_decorations() || w.state != WindowState::Normal {
+            return (0, 0);
+        }
+        let r = w.rect();
+        let edge = |v, start, end| if v < start + 4 { -1 } else if v >= end - 4 { 1 } else { 0 };
+        (edge(x, r.x, r.right()), edge(y, r.y, r.bottom()))
+    }
+
+    fn handle_mouse_click(&mut self, x: i32, y: i32, buttons: u32) -> SysResult<()> {
+        let target = self.render_engine.window_at_point(x, y);
+        let Some(win) = target.and_then(|id| self.render_engine.get_window(id)) else {
+            self.focus(None);
+            return Ok(());
+        };
+        if win.layer != LayerType::Normal {
+            let layer = win.layer;
+            self.focus(None);
+            self.click.clear();
+            if layer == LayerType::Background {
+                self.selection_start = Some(Point::new(x, y));
+            }
             return Ok(());
         }
-
-        let rel_x = x - rect.x;
-        let rel_y = y - rect.y;
-
-        // Title bar (24px height)
-        if rel_y >= 0 && rel_y < 24 {
-            let w = rect.width as i32;
-            let btn_size = 20;
-            let close_x = w - btn_size - 2;
-            let min_x = w - (btn_size * 2) - 6;
-
-            if rel_x >= close_x && rel_x < close_x + btn_size {
-                // Close
-                if self.focused_window == Some(window_id) {
-                    self.focused_window = None;
-                    self.render_engine.set_focus(None);
-                }
-                handlers::handle_destroy_window(
-                    &mut self.render_engine,
-                    &mut self.client_ports,
-                    self.taskbar_port.as_ref(),
-                    window_id,
-                );
-            } else if rel_x >= min_x && rel_x < min_x + btn_size {
-                // Minimize
-                handlers::handle_minimize_window(
-                    &mut self.render_engine,
-                    self.taskbar_port.as_ref(),
-                    window_id,
-                );
+        let window_id = win.id.0;
+        let rect = win.rect();
+        let title = win.title_height() as i32;
+        self.focus(Some(window_id));
+        let edges = self.edges(x, y);
+        if edges != (0,0) {
+            self.click.clear();
+            self.resizing = Some(Resize { id: window_id, initial: rect, edges, origin: (x, y) });
+            return Ok(());
+        }
+        if y < rect.y + title {
+            let distance = rect.right() - x;
+            if distance <= BUTTON {
+                self.close(window_id);
+            } else if distance <= 2 * BUTTON {
+                self.focus(None);
+                handlers::handle_minimize_window(&mut self.render_engine, self.taskbar_port.as_ref(), window_id);
             } else {
-                // Title bar drag ou double-click
-                if self.click.is_double_click(window_id, self.frame_count) {
-                    // Maximize/Restore
+                let now = redpowder::time::clock().ok().filter(|&t| t > 0)
+                    .unwrap_or(self.frame_count * FRAME_INTERVAL_MS);
+                let (px, py) = self.click.point;
+                if self.click.is_double_click(window_id, now) && (x-px).abs() <= 5 && (y-py).abs() <= 5 {
                     let screen_size = self.render_engine.size();
                     if let Some(win) = self.render_engine.get_window_mut(window_id) {
                         if win.state == gfx_types::window::WindowState::Maximized {
@@ -405,17 +517,31 @@ impl Server {
                         } else {
                             win.maximize(screen_size);
                         }
+                        let event = if win.state == gfx_types::window::WindowState::Maximized {
+                            lifecycle_events::MAXIMIZED
+                        } else {
+                            lifecycle_events::UNMAXIMIZED
+                        };
+                        send_lifecycle_event(self.taskbar_port.as_ref(), event, window_id, &win.title);
+                        let content = win.content();
+                        super::dispatch::resize(&self.client_ports, window_id, content.width, content.height);
                         self.render_engine.full_screen_damage();
                     }
                     self.click.clear();
                 } else {
-                    // Start drag
-                    self.drag.start(window_id, rel_x, rel_y);
-                    self.click.register(window_id, self.frame_count);
+                    self.click.register(window_id, now);
+                    self.click.point = (x,y);
+                    if self.render_engine.get_window(window_id).is_some_and(|w| w.state == WindowState::Normal) {
+                        self.drag.start(window_id, x - rect.x, y - rect.y);
+                    }
                 }
             }
+        } else {
+            self.click.clear();
+            self.client_press = Some(window_id);
+            let (cx, cy) = self.get_relative_coords(window_id, x, y);
+            dispatch_mouse_event(&self.client_ports, window_id, cx, cy, buttons, true);
         }
-
         Ok(())
     }
 

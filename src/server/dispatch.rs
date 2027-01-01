@@ -56,6 +56,16 @@ pub fn dispatch_mouse_event(
     send_event_to_window(client_ports, window_id, &event);
 }
 
+pub fn dispatch_motion(ports: &[ClientPort], id: u32, x: i32, y: i32) {
+    let event = InputEvent {
+        op: opcodes::EVENT_INPUT,
+        event_type: event_type::MOUSE_MOVE,
+        param1: x as u16 as u32,
+        param2: (y as u16 as u32) << 16,
+    };
+    send_event_to_window(ports, id, &event);
+}
+
 /// Envia evento de lifecycle para a taskbar.
 pub fn send_lifecycle_event(
     taskbar_port: Option<&Port>,
@@ -98,4 +108,19 @@ fn send_event_to_window(client_ports: &[ClientPort], window_id: u32, event: &Inp
     if let Some(client) = client_ports.iter().find(|c| c.window_id == window_id) {
         let _ = client.port.send(bytes, 0);
     }
+}
+
+pub fn resize(ports: &[ClientPort], id: u32, width: u32, height: u32) {
+    let event = redpowder::event::ResizeEvent { op: opcodes::EVENT_RESIZE, width, height };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(core::ptr::addr_of!(event).cast(), core::mem::size_of_val(&event))
+    };
+    if let Some(client) = ports.iter().find(|c| c.window_id == id) {
+        let _ = client.port.send(bytes, 0);
+    }
+}
+
+pub fn close(ports: &[ClientPort], id: u32) {
+    let event = InputEvent { op: opcodes::EVENT_CLOSE, event_type: 0, param1: 0, param2: 0 };
+    send_event_to_window(ports, id, &event);
 }

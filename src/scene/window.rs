@@ -42,6 +42,9 @@ pub struct Window {
     pub position: Point,
     /// Tamanho da janela.
     pub size: Size,
+    /// O cliente mantém o mesmo buffer mesmo quando a janela ocupa outra área.
+    pub buffer_size: Size,
+    front: usize,
     /// Memória compartilhada com o cliente.
     pub shm: SharedMemory,
     /// Flags de comportamento.
@@ -73,6 +76,8 @@ impl Window {
             id: WindowId(id),
             position: Point::ZERO,
             size,
+            buffer_size: size,
+            front: 0,
             shm,
             flags: WindowFlags::NONE,
             state: WindowState::Normal,
@@ -117,7 +122,7 @@ impl Window {
     /// Retorna se a janela tem decorações.
     #[inline]
     pub fn has_decorations(&self) -> bool {
-        !self.flags.has(WindowFlags::BORDERLESS)
+        self.layer == LayerType::Normal && !self.flags.has(WindowFlags::BORDERLESS)
     }
 
     /// Retorna se a janela tem sombra.
@@ -184,7 +189,6 @@ impl Window {
     /// Minimiza a janela.
     pub fn minimize(&mut self) {
         if self.state != WindowState::Minimized {
-            self.restore_rect = Some(self.rect());
             self.state = WindowState::Minimized;
             self.dirty = true;
         }
@@ -192,6 +196,11 @@ impl Window {
 
     /// Restaura a janela.
     pub fn restore(&mut self) {
+        if self.state == WindowState::Minimized && self.restore_rect.is_some() {
+            self.state = WindowState::Maximized;
+            self.dirty = true;
+            return;
+        }
         if let Some(rect) = self.restore_rect.take() {
             self.position = Point::new(rect.x, rect.y);
             self.size = Size::new(rect.width, rect.height);
@@ -204,8 +213,9 @@ impl Window {
     pub fn maximize(&mut self, screen_size: Size) {
         if self.state != WindowState::Maximized {
             self.restore_rect = Some(self.rect());
-            self.position = Point::ZERO;
-            self.size = screen_size;
+            let top = redpowder::window::protocol::TOP_BAR_HEIGHT;
+            self.position = Point::new(0, top as i32);
+            self.size = Size::new(screen_size.width, screen_size.height.saturating_sub(top));
             self.state = WindowState::Maximized;
             self.dirty = true;
         }
@@ -215,26 +225,56 @@ impl Window {
     // ACESSO AOS PIXELS
     // =========================================================================
 
+    pub fn acquire_frame(&mut self) {
+        if self.layer == LayerType::Panel {
+            let n = (self.buffer_size.width * self.buffer_size.height) as usize;
+            let ready = unsafe { &*self.shm.as_ptr().cast::<core::sync::atomic::AtomicU32>().add(n * 3) };
+            use core::sync::atomic::Ordering;
+            if ready.load(Ordering::Acquire) & 4 != 0 {
+                let next = ready.swap(self.front as u32, Ordering::AcqRel);
+                self.front = (next % 4).min(2) as usize;
+            }
+        }
+    }
+
+    pub fn title_height(&self) -> u32 {
+        if self.layer == LayerType::Normal && self.has_decorations() {
+            crate::ui::decoration::TITLEBAR_HEIGHT
+        } else {
+            0
+        }
+    }
+
+    pub fn content(&self) -> Rect {
+        let top = self.title_height();
+        Rect::new(self.position.x, self.position.y + top as i32, self.size.width, self.size.height.saturating_sub(top))
+    }
+
     /// Retorna pixels da janela como slice (acesso direto à SHM).
     ///
     /// # Safety
     /// O caller deve estar ciente de que o conteúdo pode ser alterado pelo cliente
     /// concorrentemente. No entanto, para composição, um blit sequencial é aceitável.
     pub fn pixels(&self) -> &[u32] {
-        let count = (self.size.width * self.size.height) as usize;
+        let count = (self.buffer_size.width * self.buffer_size.height) as usize;
         let src_ptr = self.shm.as_ptr() as *const u32;
-        unsafe { core::slice::from_raw_parts(src_ptr, count) }
+        unsafe { core::slice::from_raw_parts(src_ptr.add(self.front * count), count) }
     }
 
     /// Verifica se um ponto está dentro da janela.
     #[inline]
     pub fn contains_point(&self, x: i32, y: i32) -> bool {
-        self.rect().contains_point(Point::new(x, y))
+        if self.has_decorations() && self.state == WindowState::Normal {
+            self.rect().expand(4).contains_point(Point::new(x, y))
+        } else {
+            self.rect().contains_point(Point::new(x, y))
+        }
     }
 
     /// Converte coordenadas globais para locais da janela.
     #[inline]
     pub fn to_local(&self, x: i32, y: i32) -> Point {
-        Point::new(x - self.position.x, y - self.position.y)
+        let area = self.content();
+        Point::new(x - area.x, y - area.y)
     }
 }

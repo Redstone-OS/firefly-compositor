@@ -122,3 +122,25 @@ pub fn draw_colored(
         }
     }
 }
+
+/// Seta dupla alinhada com o eixo da borda ou diagonal do canto.
+pub fn resize(buf: &mut [u32], size: Size, x: i32, y: i32, (dx, dy): (i32, i32)) {
+    use gfx_types::geometry::Rect;
+    use crate::render::Blitter;
+    for (radius, color) in [(1, Color::BLACK), (0, Color::WHITE)] {
+        let mut dot = |a: i32, b: i32| {
+            let side = (radius * 2 + 1) as u32;
+            Blitter::fill_rect(buf, size, Rect::new(x+a-radius, y+b-radius, side, side), color);
+        };
+        for i in -8..=8 {
+            dot(i * dx, i * dy);
+        }
+        for d in [-1, 1] {
+            for i in 0..=4 {
+                for k in [-1, 1] {
+                    dot(d * (8-i) * dx + k * i * dy, d * (8-i) * dy - k * i * dx);
+                }
+            }
+        }
+    }
+}

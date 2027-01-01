@@ -55,6 +55,10 @@ pub struct RenderEngine {
     windows: BTreeMap<u32, Window>,
     /// Reutiliza a capacidade entre frames sem manter referências às janelas.
     windows_to_render: Vec<u32>,
+    /// Sem menu aberto, basta misturar as linhas da barra superior.
+    pub popup_open: bool,
+    pub selection: Option<Rect>,
+    pub resize_cursor: (i32, i32),
     /// Tracker de damage.
     damage: DamageTracker,
     /// Próximo ID de janela.
@@ -91,6 +95,9 @@ impl RenderEngine {
             layers: LayerManager::new(),
             windows: BTreeMap::new(),
             windows_to_render: Vec::new(),
+            popup_open: false,
+            selection: None,
+            resize_cursor: (0, 0),
             damage,
             next_window_id: 1,
             frame_count: 0,
@@ -196,7 +203,14 @@ impl RenderEngine {
     pub fn move_window(&mut self, id: u32, x: i32, y: i32) {
         if let Some(window) = self.windows.get_mut(&id) {
             self.damage.add(window.rect());
-            window.move_to(x, y);
+            if window.layer == LayerType::Normal {
+                let top = redpowder::window::protocol::TOP_BAR_HEIGHT as i32;
+                let right = self.display_info.width.saturating_sub(window.size.width) as i32;
+                let bottom = self.display_info.height.saturating_sub(window.size.height) as i32;
+                window.move_to(x.clamp(0, right), y.clamp(top, bottom.max(top)));
+            } else {
+                window.move_to(x, y);
+            }
             self.damage.add(window.rect());
         }
     }
@@ -266,7 +280,7 @@ impl RenderEngine {
     pub fn window_at_point(&self, x: i32, y: i32) -> Option<u32> {
         for window_id in self.layers.iter_top_to_bottom() {
             if let Some(window) = self.windows.get(&window_id.0) {
-                if window.is_visible() && window.contains_point(x, y) {
+                if window.layer != LayerType::Panel && window.is_visible() && window.contains_point(x, y) {
                     return Some(window_id.0);
                 }
             }
@@ -365,11 +379,26 @@ impl RenderEngine {
         for i in 0..self.windows_to_render.len() {
             let window_id = self.windows_to_render[i];
             self.composite_window(window_id);
+            // A seleção fica entre o papel de parede e a primeira janela.
+            if self.windows.get(&window_id).is_some_and(|w| w.layer == LayerType::Background) {
+                if let Some(r) = self.selection {
+                    for y in r.top()..r.bottom() {
+                        for x in r.left()..r.right() {
+                            Blitter::put_pixel_blend(&mut self.backbuffer, size, x, y, Color(0x483985ed));
+                        }
+                    }
+                    Blitter::stroke_rect(&mut self.backbuffer, size, r, 1, Color(0xff529dff));
+                }
+            }
         }
 
         // 4. Desenhar cursor
         if self.cursor_visible {
-            crate::ui::cursor::draw(&mut self.backbuffer, size, mouse_x, mouse_y);
+            if self.resize_cursor == (0, 0) {
+                crate::ui::cursor::draw(&mut self.backbuffer, size, mouse_x, mouse_y);
+            } else {
+                crate::ui::cursor::resize(&mut self.backbuffer, size, mouse_x, mouse_y, self.resize_cursor);
+            }
         }
 
         // 5. Apresentar
@@ -389,9 +418,8 @@ impl RenderEngine {
         };
 
         let src_pixels = window.pixels();
-        let src_size = window.size;
+        let src_size = window.buffer_size;
         let dst_size = self.size();
-        let position = window.position;
 
         // Desenhar sombra se habilitado
         if window.has_shadow() {
@@ -405,36 +433,24 @@ impl RenderEngine {
             );
         }
 
-        // Blit
-        if window.is_transparent() {
-            Blitter::blit_alpha(
-                &mut self.backbuffer,
-                dst_size,
-                src_pixels,
-                src_size,
-                Rect::from_size(src_size),
-                position,
-            );
-        } else {
-            Blitter::blit_opaque(
-                &mut self.backbuffer,
-                dst_size,
-                src_pixels,
-                src_size,
-                Rect::from_size(src_size),
-                position,
-            );
+        let content = window.content();
+        let area = Rect::from_size(src_size);
+        // Até o próximo commit, recortar o quadro antigo sem esticar o texto.
+        if content.size() != src_size {
+            Blitter::fill_rect(&mut self.backbuffer, dst_size, content, Color(0xff171820));
         }
-
-        // Indicador de foco (borda colorida)
-        if self.focused_window == Some(id) && window.has_decorations() {
-            Blitter::stroke_rect(
-                &mut self.backbuffer,
-                dst_size,
-                window.rect(),
-                2,
-                Color::REDSTONE_ACCENT,
-            );
+        let mut clip = Rect::new(0, 0, area.width.min(content.width), area.height.min(content.height));
+        if window.is_transparent() {
+            if window.layer == LayerType::Panel && !self.popup_open {
+                clip.height = clip.height.min(redpowder::window::protocol::TOP_BAR_HEIGHT);
+            }
+            Blitter::blit_alpha(&mut self.backbuffer, dst_size, src_pixels, src_size, clip, content.origin());
+        } else {
+            Blitter::blit_opaque(&mut self.backbuffer, dst_size, src_pixels, src_size, clip, content.origin());
+        }
+        if window.has_decorations() {
+            crate::ui::decoration::draw(&mut self.backbuffer, dst_size, window.rect(),
+                &window.title, self.focused_window == Some(id));
         }
     }
 
