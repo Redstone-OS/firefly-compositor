@@ -44,6 +44,8 @@ pub struct Server {
     running: bool,
     /// Contador de frames.
     frame_count: u64,
+    key_events: u64,
+    mouse_events: u64,
     /// Portas de clientes conectados.
     client_ports: Vec<ClientPort>,
     /// Janela com foco.
@@ -99,6 +101,8 @@ impl Server {
             input: InputManager::new(),
             running: true,
             frame_count: 0,
+            key_events: 0,
+            mouse_events: 0,
             client_ports: Vec::new(),
             focused_window: None,
             mouse: MouseState::new(),
@@ -122,10 +126,9 @@ impl Server {
             if loop_count % 600 == 0 {
                 let (_, win_count) = self.render_engine.stats();
                 redpowder::println!(
-                    "[Firefly] Loop {}, {} janelas, foco={:?}",
-                    loop_count,
-                    win_count,
-                    self.focused_window
+                    "[Firefly] Loop {}, {} janelas, foco={:?}, teclas={}, mouse={}, pos=({},{})",
+                    loop_count, win_count, self.focused_window,
+                    self.key_events, self.mouse_events, self.mouse.x, self.mouse.y
                 );
             }
 
@@ -255,6 +258,7 @@ impl Server {
 
         // Processar teclado
         if req.event_type == 1 {
+            self.key_events += 1;
             if let Some(target_id) = self.focused_window {
                 dispatch_key_event(
                     &self.client_ports,
@@ -267,6 +271,7 @@ impl Server {
 
         // Processar mouse
         if req.event_type == 2 {
+            self.mouse_events += 1;
             self.mouse.update(req.mouse_x, req.mouse_y);
             self.process_mouse_input(req.mouse_buttons)?;
         }

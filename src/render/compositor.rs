@@ -53,6 +53,8 @@ pub struct RenderEngine {
     layers: LayerManager,
     /// Janelas registradas.
     windows: BTreeMap<u32, Window>,
+    /// Reutiliza a capacidade entre frames sem manter referências às janelas.
+    windows_to_render: Vec<u32>,
     /// Tracker de damage.
     damage: DamageTracker,
     /// Próximo ID de janela.
@@ -88,6 +90,7 @@ impl RenderEngine {
             backbuffer,
             layers: LayerManager::new(),
             windows: BTreeMap::new(),
+            windows_to_render: Vec::new(),
             damage,
             next_window_id: 1,
             frame_count: 0,
@@ -351,20 +354,16 @@ impl RenderEngine {
         );
 
         // 2. Coletar janelas para renderizar (ordenadas por layer)
-        let windows_to_render: Vec<u32> = self
-            .layers
-            .iter_bottom_to_top()
-            .filter(|id| {
-                self.windows
-                    .get(&id.0)
-                    .map(|w| w.is_visible())
-                    .unwrap_or(false)
-            })
-            .map(|id| id.0)
-            .collect();
+        self.windows_to_render.clear();
+        for id in self.layers.iter_bottom_to_top() {
+            if self.windows.get(&id.0).is_some_and(|window| window.is_visible()) {
+                self.windows_to_render.push(id.0);
+            }
+        }
 
-        // 3. Compor janelas
-        for window_id in windows_to_render {
+        // 3. Copiar só o ID antes de emprestar o compositor mutavelmente.
+        for i in 0..self.windows_to_render.len() {
+            let window_id = self.windows_to_render[i];
             self.composite_window(window_id);
         }
 
