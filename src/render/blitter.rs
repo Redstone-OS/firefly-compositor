@@ -323,6 +323,16 @@ impl Blitter {
     #[inline]
     pub fn stroke_rect(dst: &mut [u32], dst_size: Size, rect: Rect, thickness: u32, color: Color) {
         let t = thickness;
+        if t == 0 || rect.width == 0 || rect.height == 0 {
+            return;
+        }
+
+        // Quando as bordas se encontram, todo o retângulo faz parte do contorno.
+        if t.saturating_mul(2) >= rect.width.min(rect.height) {
+            Self::fill_rect(dst, dst_size, rect, color);
+            return;
+        }
+
         // Top
         Self::fill_rect(
             dst,
